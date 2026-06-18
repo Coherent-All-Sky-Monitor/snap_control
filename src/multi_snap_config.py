@@ -60,6 +60,9 @@ except ImportError as exc:  # pragma: no cover
 
 from casperfpga import CasperFpga, TapcpTransport, KatcpTransport
 
+# Robust program-once + readiness-gate helper (same src/ dir, flat layout).
+from program_snap import program_board
+
 LOGGER = logging.getLogger("multi_snap_config")
 
 # -----------------------------------------------------------------------------
@@ -218,17 +221,19 @@ def _configure_board(board: dict, common: dict,
         )
         macs[ip] = _mac_to_int(dest["mac"])
 
-    # Connecting to the SNAP. This connects to the SNAP
-    # and uploads the bitstream to the SNAP. We do this before casm_f.snap_fengine.SnapFengine
-    # because it doesn't work with the max_time_delay error.
-    if programmed is False:
-        LOGGER.info("Connecting to %s at IP=%s …" % (host,source_ip))
-        snap = CasperFpga(source_ip, transport=TapcpTransport)
-        LOGGER.info("Using CasperFpga at first, to fix max_time_delay error")
-        snap.upload_to_ram_and_program(fpgfile)
-
-    time.sleep(10)
-    snap = snap_fengine.SnapFengine(source_ip, use_microblaze=True)
+    # Bring the board up. program_board() programs ONCE, gates on a real tapcp
+    # readiness check (instead of the old blind time.sleep(10), which raced the
+    # board's re-DHCP/MMCM-relock tail and caused the intermittent
+    # adc16_use_synth write failures), then ADC-initialises -- returning a ready
+    # SnapFengine. It never reprograms on ERROR_MMCM (a real clock fault), which
+    # the old double/triple-program fallback did and which compounds the wedge
+    # into a chassis-power-cycle. See program_snap.py for the full rationale.
+    LOGGER.info("Connecting to %s at IP=%s …" % (host, source_ip))
+    snap = program_board(
+        source_ip,
+        fpgfile=fpgfile,
+        program=(programmed is False),
+    )
 
     LOGGER.info(
         "Configuring %s (feng_id=%d) – src %s:%d → %d dests",
@@ -239,20 +244,15 @@ def _configure_board(board: dict, common: dict,
         len(dests),
     )
 
-    time.sleep(10)
-    # Programming the SNAP. This is the main function that programs the SNAP
-    # and initializes the ADC.
-    if programmed is False:
-        try:
-            snap.program(fpgfile, initialize_adc=True)
-        except Exception:
-            print("Initial program failed. Attempting to initialize ADC.")
-            snap.adc.initialize()
-            snap.program(fpgfile, initialize_adc=True)
-
     if adc_gain is not None:
-        snap.adc.initialize()
-        LOGGER.info("Setting ADC gain to %d", adc_gain)
+        # Setting coarse gain is a single SPI write to HMCAD1511 reg 0x2A; it
+        # needs no ADC (re)training. Do NOT call snap.adc.initialize() here: on an
+        # already-programmed, streaming board it re-runs link training, tears down
+        # the data path, and can throw ERROR_MMCM / wedge the clock chips -- i.e.
+        # it can kill a working board over a gain tweak. program_board() already
+        # trained the ADC when it programmed; an already-programmed board doesn't
+        # need it.
+        LOGGER.info("Setting ADC gain to %s", adc_gain)
         _set_gain(snap.adc.adc.adc, adc_gain)
 
     # Configuring the SNAP. This is the main function that configures the SNAP
@@ -379,7 +379,7 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--feng_id", type=str, nargs='+', help="Feng ID(s) for the SNAP", 
                     default=None)
     ap.add_argument("--eq_coeffs", type=int, default=None, help="EQ coefficients for the SNAP")
-    ap.add_argument("--adc_gain", type=float, default=None, 
+    ap.add_argument("--adc_gain", type=float, default=None, nargs="+",
     help="ADC gain for the SNAP must be one of: 1, 1.25, 2, 2.5, 4, 5, 8, 10, 12.5, 16, 20, 25, 32, 50.", 
     choices=[1, 1.25, 2, 2.5, 4, 5, 8, 10, 12.5, 16, 20, 25, 32, 50])
     return ap.parse_args()
@@ -408,7 +408,7 @@ def main() -> None:  # pragma: no cover
                 snap = _configure_board(boards[0], common, args.nchan_packet, 
                                  ip, programmed=args.programmed, 
                                  feng_id=feng_id, test_mode=args.test_mode,
-                                 adc_gain=args.adc_gain,
+                                 adc_gain=args.adc_gain[kk],
                                  eq_coeffs=args.eq_coeffs,
                                  fft_shift=args.fft_shift, 
                                  )

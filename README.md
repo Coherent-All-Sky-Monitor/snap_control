@@ -115,3 +115,45 @@ boards:
 3. Programs the FPGA with the specified bitstream (if needed)
 4. Configures each board to stream its part of the 4096-channel band
 5. Provides status summary with throughput and packet rate information
+
+## Programming SNAPs (`src/program_snap.py`)
+
+`multi_snap_config.py` programs each board through `program_snap.program_board()`,
+which fixed two long-standing "flaky SNAP" failures. The module is usable on its
+own for bring-up and diagnostics:
+
+```python
+from program_snap import program_board, program_many, health_sweep
+
+f  = program_board(51, fpgfile=FN)        # program once, gate, ADC-init
+fs = program_many([51, 73, 62], fpgfile=FN)
+health_sweep([51, 73, 62], fpgfile=FN)    # per-board {reachable, 250MHz, PPS} table
+```
+
+(Bare ints are expanded to `192.168.120.<n>`; pass full IP strings otherwise.)
+
+### Gotchas this encodes
+
+- **Post-program boot race.** casperfpga's `progdev()` does a blind
+  `time.sleep(10)` and never checks the microblaze came back (`wait_complete` is
+  ignored). When a board's re-DHCP / MMCM-relock runs past 10 s, the next
+  transaction (the ADC init's write to `adc16_use_synth`) hits a half-booted
+  tapcp server and raises. `program_board` programs **once** and then gates on a
+  real readiness check (`wait_ready`) — replacing the old blind sleeps and the
+  double/triple-program fallback.
+- **Never reprogram on a clock fault.** `ADC initialization failed with code 2`
+  (`ERROR_MMCM`) means no valid 250 MHz reached the fabric. Reprogramming does
+  not help and a failed ADC init can wedge the external HMC922/HMCAD clock chips
+  in a state that survives FPGA reconfig, turning a retry loop into a required
+  chassis power cycle. `program_board` raises `ClockFault` and stops instead.
+  Discriminate a genuine fault from a wedge by power-cycling, then init **once**:
+  locks ⇒ was a wedge; still ERROR_MMCM ⇒ genuine Valon/cable/splitter fault.
+- **100 MHz vs 250 MHz.** Management/tapcp rides a fixed ~100 MHz oscillator
+  (`sys_clkcounter`), so a board stays reachable even when its 250 MHz data path
+  is dead. There is no cheap FPGA counter that proxies the 250 MHz — the ADC
+  training result is the only true check.
+- **PPS is daisy-chained A→K** across the SNAPs in a chassis. A board can lock
+  its 250 MHz cleanly yet report no PPS purely because an upstream board is down.
+  `pps_present` (tt_lsb advancing) is a PPS-presence probe, not a clock probe.
+- **Power-cycling reverts every board to its golden image**, so a chassis cycle
+  for one bad board means re-flashing snap_f to the whole array and re-syncing.
