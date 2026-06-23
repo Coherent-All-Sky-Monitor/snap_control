@@ -245,13 +245,13 @@ def _configure_board(board: dict, common: dict,
     )
 
     if adc_gain is not None:
-        # Setting coarse gain is a single SPI write to HMCAD1511 reg 0x2A; it
-        # needs no ADC (re)training. Do NOT call snap.adc.initialize() here: on an
-        # already-programmed, streaming board it re-runs link training, tears down
-        # the data path, and can throw ERROR_MMCM / wedge the clock chips -- i.e.
-        # it can kill a working board over a gain tweak. program_board() already
-        # trained the ADC when it programmed; an already-programmed board doesn't
-        # need it.
+        # _set_gain writes HMCAD1511 reg 0x2A through snap.adc.adc.adc -- but that
+        # snapadc handle is only assigned inside Adc.initialize() (adc.py:39),
+        # bundled with the link re-train. There is no lighter API to get the
+        # handle, so initialize() is required here even on an already-programmed
+        # board (it re-trains the ADC link; on a marginal board that can throw
+        # ERROR_MMCM, but it's the only supported path to set gain).
+        snap.adc.initialize()
         LOGGER.info("Setting ADC gain to %s", adc_gain)
         _set_gain(snap.adc.adc.adc, adc_gain)
 
@@ -438,7 +438,9 @@ def main() -> None:  # pragma: no cover
 
     LOGGER.info(f"All requested boards processed. {len(snaps)} boards configured.")
 
-    if args.do_sync is True:
+    if args.do_sync is True and not snaps:
+        LOGGER.error("No boards configured successfully -- skipping sync.")
+    elif args.do_sync is True:
         LOGGER.info("Doing sync")
         # PPS presence sanity
         checks = concurrently(snaps, pps_two_ticks_ok)

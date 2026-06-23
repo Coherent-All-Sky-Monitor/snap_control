@@ -81,8 +81,19 @@ class ClockFault(RuntimeError):
 
 
 def _ip(n: Union[int, str]) -> str:
-    """Map a board id to an IP: an int -> 192.168.120.<n>, a str passes through."""
-    return n if isinstance(n, str) else "%s.%d" % (SNAP_SUBNET, n)
+    """Resolve a board id to an IP. Accepts:
+
+    * a bare host number -- int ``51`` or str ``"51"`` -> ``192.168.120.51``
+      (expanded onto SNAP_SUBNET);
+    * a full IP string -- ``"10.70.0.11"`` -> used verbatim;
+    * any other string (e.g. a hostname) -> used verbatim.
+    """
+    s = str(n).strip()
+    if "." in s:
+        return s                                 # full IP / dotted name -- as-is
+    if s.isdigit():
+        return "%s.%s" % (SNAP_SUBNET, s)        # bare host number -> subnet
+    return s                                      # hostname -> as-is
 
 
 def wait_ready(ip: str, timeout: float = 45, settle: int = 3,
@@ -128,29 +139,35 @@ def program_board(n: Union[int, str], fpgfile: str = DEFAULT_FPG,
 
     Replaces the old double/triple-program + blind-sleep dance. When
     ``program`` is True the board is programmed ONCE, gated on readiness, then
-    ADC-initialised; transport (boot-race) errors are reprogram-retried, marginal
-    link errors (LINE/FRAME/RAMP) are re-aligned in place, and ERROR_MMCM raises
-    :class:`ClockFault` WITHOUT reprogramming. When ``program`` is False the board
-    is assumed already running snap_f: we only gate readiness and construct the
-    SnapFengine (the constructor reads live registers, so it cannot introspect a
-    golden-image board -- program first).
+    ADC-initialised. The board is NEVER reprogrammed on an ADC-init failure
+    (that is what wedges the clock chips / drops a board to its golden image):
+    every ADC code -- including ERROR_MMCM -- is retried by re-running
+    adc.initialize() IN PLACE, which is stochastic and often recovers (an MMCM
+    lock failure on .73 cleared on a re-init). Only a transport (boot-race) error
+    triggers a reprogram. A persistent ERROR_MMCM after all retries raises
+    :class:`ClockFault`. When ``program`` is False the board is assumed already
+    running snap_f: we only gate readiness and construct the SnapFengine (the
+    constructor reads live registers, so it cannot introspect a golden-image
+    board -- program first).
     """
     ip = _ip(n)
-    last: Optional[Exception] = None
 
     if not program:
         wait_ready(ip)
-        return snap_fengine.SnapFengine(ip, fpgfile=fpgfile,
-                                        use_microblaze=use_microblaze)
+        # No fpgfile= -- on an already-running board the constructor introspects
+        # the LIVE register map off the firmware. Passing fpgfile= would force it
+        # to read+decode the .fpg from disk, which breaks if the YAML's fpg path
+        # is stale/missing and leaves a half-built fengine (adc=None).
+        return snap_fengine.SnapFengine(ip, use_microblaze=use_microblaze)
 
+    # Program ONCE up front, then retry ADC init *in place*. The board is only
+    # reprogrammed for a transport (boot-race) error -- NEVER for a failed ADC
+    # init. Reprogramming a board whose ADC init just failed is what drops it off
+    # the net onto its golden image (the "lost eth/ip, needs power cycle" wedge).
+    f = _program_and_connect(ip, fpgfile, use_microblaze)
+
+    last: Optional[Exception] = None
     for attempt in range(1, retries + 1):
-        wait_ready(ip)                                   # MB up before we touch it
-        cf = CasperFpga(ip, transport=TapcpTransport)
-        cf.upload_to_ram_and_program(fpgfile)            # reboots board
-        wait_ready(ip)                                   # <-- the missing gate
-        # fpgfile= => register map comes from the .fpg, not stale flash metadata.
-        f = snap_fengine.SnapFengine(ip, fpgfile=fpgfile,
-                                     use_microblaze=use_microblaze)
         try:
             f.adc.initialize()                           # success == 250 MHz locked
             pps = pps_present(f)
@@ -161,27 +178,51 @@ def program_board(n: Union[int, str], fpgfile: str = DEFAULT_FPG,
         except RuntimeError as e:
             last = e
             msg = str(e)
-            if "code 2" in msg:
-                # ERROR_MMCM: no valid 250 MHz. Do NOT reprogram -- compounds the
-                # clock-chip wedge. Report and stop.
-                print("%s: CLOCK FAULT -- MMCM not locked (no valid 250 MHz). "
-                      "Not reprogramming; suspect Valon/cable/splitter to this "
-                      "board OR a wedged clock chip. Power-cycle then init ONCE "
-                      "to tell them apart." % ip)
-                raise ClockFault("%s: clock fault (ERROR_MMCM)" % ip) from e
             if "code" in msg:
-                # ERROR_LINE/FRAME/RAMP: clock present but marginal. Re-align in
-                # place (alignment is stochastic); do not reprogram.
-                print("%s: marginal ADC link (%s) attempt %d/%d -- re-aligning"
-                      % (ip, msg, attempt, retries))
+                # ADC training failed (any code, including ERROR_MMCM=code 2).
+                # Re-run adc.initialize() IN PLACE -- a fresh init is stochastic
+                # and often recovers, INCLUDING an MMCM lock failure (observed on
+                # .73: first init ERROR_MMCM, re-init trained clean). The thing
+                # that is NEVER safe after a failed ADC init is REPROGRAMMING --
+                # that is what wedges the clock chips / drops the board to its
+                # golden image. So we re-init in place, never reprogram, for every
+                # ADC code.
+                kind = "MMCM/no-clock" if "code 2" in msg else "marginal link"
+                print("%s: ADC init failed [%s] (%s) attempt %d/%d -- re-init in "
+                      "place (no reprogram)" % (ip, kind, msg, attempt, retries))
                 time.sleep(1)
                 continue
-            # Transport error -> post-program boot race. Reprogram + retry.
+            # Transport error -> post-program boot race. Reprogram + reconnect.
             print("%s: transport error (attempt %d/%d): %s -- reprogramming"
                   % (ip, attempt, retries, e))
             time.sleep(2)
-    raise RuntimeError("%s: ADC init failed after %d attempts: %s"
+            f = _program_and_connect(ip, fpgfile, use_microblaze)
+
+    # Retries exhausted. A persistent ERROR_MMCM means no usable 250 MHz despite
+    # repeated in-place re-inits -> genuine clock fault (raise ClockFault so
+    # callers can tell it apart from a marginal-link or transport failure).
+    if last is not None and "code 2" in str(last):
+        print("%s: CLOCK FAULT -- MMCM still not locked after %d in-place "
+              "re-inits. Not reprogrammed. Suspect Valon/cable/splitter to this "
+              "board OR a wedged clock chip; power-cycle then init ONCE to tell "
+              "them apart." % (ip, retries))
+        raise ClockFault("%s: clock fault (ERROR_MMCM)" % ip) from last
+    raise RuntimeError("%s: ADC init failed after %d attempts (last: %s). "
+                       "Board left programmed and reachable -- NOT reprogrammed."
                        % (ip, retries, last))
+
+
+def _program_and_connect(ip: str, fpgfile: str, use_microblaze: bool):
+    """Gate readiness, program once, gate again, return a connected SnapFengine.
+
+    No fpgfile= on the constructor -- the board is running snap_f after the
+    upload, so it introspects the live register map (see program_board).
+    """
+    wait_ready(ip)                                       # MB up before we touch it
+    cf = CasperFpga(ip, transport=TapcpTransport)
+    cf.upload_to_ram_and_program(fpgfile)                # reboots board
+    wait_ready(ip)                                       # <-- the missing gate
+    return snap_fengine.SnapFengine(ip, use_microblaze=use_microblaze)
 
 
 def program_many(ns: List[Union[int, str]], fpgfile: str = DEFAULT_FPG,
