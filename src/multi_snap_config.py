@@ -63,6 +63,10 @@ from casperfpga import CasperFpga, TapcpTransport, KatcpTransport
 # Robust program-once + readiness-gate helper (same src/ dir, flat layout).
 from program_snap import program_board
 
+# In-place ADC re-init attempts in the --programmed gain path before giving up on
+# a board (no reprogram -- see the retry block in _configure_board).
+_ADC_INIT_RETRIES = 3
+
 LOGGER = logging.getLogger("multi_snap_config")
 
 # -----------------------------------------------------------------------------
@@ -251,7 +255,28 @@ def _configure_board(board: dict, common: dict,
         # handle, so initialize() is required here even on an already-programmed
         # board (it re-trains the ADC link; on a marginal board that can throw
         # ERROR_MMCM, but it's the only supported path to set gain).
-        snap.adc.initialize()
+        #
+        # Retry adc.initialize() IN PLACE (never reprogram -- that is what wedges
+        # the clock chips / drops the board to its golden image). A single attempt
+        # used to abort a whole board on a transient marginal code: e.g. .62 died
+        # on ERROR_RAMP (code 5) on 2026-06-23 and a re-init would have trained
+        # clean. Codes 3/4/5 (line/frame/ramp) and 2 (MMCM) are all stochastic and
+        # usually clear on a re-init. See program_snap.program_board for the same
+        # logic on the programming path.
+        for attempt in range(1, _ADC_INIT_RETRIES + 1):
+            try:
+                snap.adc.initialize()
+                break
+            except RuntimeError as e:
+                if attempt >= _ADC_INIT_RETRIES:
+                    LOGGER.error(
+                        "%s: ADC init failed after %d in-place attempts (%s) -- "
+                        "not reprogrammed", source_ip, _ADC_INIT_RETRIES, e)
+                    raise
+                LOGGER.warning(
+                    "%s: ADC init failed (%s) attempt %d/%d -- re-init in place",
+                    source_ip, e, attempt, _ADC_INIT_RETRIES)
+                time.sleep(1)
         LOGGER.info("Setting ADC gain to %s", adc_gain)
         _set_gain(snap.adc.adc.adc, adc_gain)
 
