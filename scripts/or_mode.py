@@ -24,7 +24,7 @@ REF_IP = "192.168.120.52"   # main-array reference board (read-only access!)
 OR_IP = "10.71.0.107"       # outrigger SNAP
 FS_HZ = 250e6               # ADC sample rate (TT ticks per second)
 SYNC_TOL_S = 0.050          # required |dTT| after a slave-sync
-TRIP_S = 0.200              # |dTT| beyond which we resync / trip
+TRIP_S = 0.100          # |dTT| beyond which we resync / trip (receiver window is ~134 ms)
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPTS_DIR)
