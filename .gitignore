@@ -8,3 +8,5 @@ __pycache__/
 
 # OS-specific junk
 .DS_Store
+logs/
+scripts/or_mode.state
