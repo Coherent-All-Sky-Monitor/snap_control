@@ -1,0 +1,82 @@
+# casm_feng_layout_outrigger.yaml — SNAP OR (outrigger) layout
+# ---------------------------------------------------------------------------
+# SNAP OR is NOT on the 10G switch: it sits on a point-to-point fiber to
+# zapdos ens6d1 (10.71.0.1). Packets are kernel-routed by zapdos onto the
+# switch fabric (ens6, 192.168.120.1) and on to the corr 100G NICs.
+# Therefore every destination's `mac` below is zapdos's ens6d1 MAC
+# (24:8a:07:ee:c9:f1) — the next hop — NOT the corr NIC's own MAC.
+# zapdos rewrites the MAC per-hop; the `ip` fields are the real corr NICs.
+#
+# dest_port is 13000 for connectivity testing: the live ingest
+# (casm_ant_udpdb_stats) reads port 14000 on these same NICs, so 13000
+# lands on the right interfaces while staying invisible to production.
+# Switch to 14000 only once feng_id assignment is settled with the
+# capture pipeline.
+#
+# Run against the outrigger ONLY, e.g.:
+#   python3 src/multi_snap_config.py configs/casm_feng_layout_outrigger.yaml \
+#       --ip 10.71.0.107 --feng_id 43 --adc_gain 25 --eq_coeffs 512 --programmed
+# (--adc_gain is required with --ip; omitting it crashes _configure_board)
+# ---------------------------------------------------------------------------
+
+common:
+  fpgfile: /home/user/software/casm_snap_f/firmware/snap_f_12i_4kc/outputs/snap_f_12i_4kc_2025-05-08_1446.fpg    # Bitstream programmed to every board
+  source_port: 10000                         # UDP source port on all SNAPs
+  nic: eth0                                  # Down‑stream 10‑GbE NIC name (identical for all boards)
+  nchan: 512                                 # Channels streamed PER DESTINATION (6 dests x 512 = 3072 total)
+  nchan_packet: 512                          # Channels per UDP packet
+  destinations:                              # Corner‑turn targets (same subband split as core array)
+    - ip: 192.168.120.210
+      mac: 24:8a:07:ee:c9:f1                 # zapdos ens6d1 (next hop)
+      server: casm-corr1
+      nic_name: ens1006f0np0
+      start_chan: 512
+      dest_port: 13000
+      freq_range_mhz: [453.125, 468.75]
+    - ip: 192.168.120.211
+      mac: 24:8a:07:ee:c9:f1                 # zapdos ens6d1 (next hop)
+      server: casm-corr1
+      nic_name: ens1006f1np1
+      start_chan: 1024
+      dest_port: 13000
+      freq_range_mhz: [437.5, 453.125]
+    - ip: 192.168.120.212
+      mac: 24:8a:07:ee:c9:f1                 # zapdos ens6d1 (next hop)
+      server: casm-corr1
+      nic_name: ens4013f0np0
+      start_chan: 1536
+      dest_port: 13000
+      freq_range_mhz: [421.875, 437.5]
+    - ip: 192.168.120.220
+      mac: 24:8a:07:ee:c9:f1                 # zapdos ens6d1 (next hop)
+      server: casm-corr2
+      nic_name: ens1006f0np0
+      start_chan: 2048
+      dest_port: 13000
+      freq_range_mhz: [406.25, 421.875]
+    - ip: 192.168.120.221
+      mac: 24:8a:07:ee:c9:f1                 # zapdos ens6d1 (next hop)
+      server: casm-corr2
+      nic_name: ens1006f1np1
+      start_chan: 2560
+      dest_port: 13000
+      freq_range_mhz: [390.625, 406.25]
+    - ip: 192.168.120.222
+      mac: 24:8a:07:ee:c9:f1                 # zapdos ens6d1 (next hop)
+      server: casm-corr2
+      nic_name: ens4013f0np0
+      start_chan: 3072
+      dest_port: 13000
+      freq_range_mhz: [375.0, 390.625]
+
+# ------------------------
+# Per‑board configuration
+# ------------------------
+# ONLY the outrigger lives in this file. The core array boards were removed
+# so that running this yaml without --ip can never reprogram the array.
+boards:
+  - name: snapOR
+    host: snapOR
+    source_ip: 10.71.0.107            # 10‑GbE core IP on the zapdos p2p link
+    source_mac: 00:32:a2:c5:18:05     # observed live in zapdos ARP on ens6d1
+    feng_id: 43                       # core array uses 0–42

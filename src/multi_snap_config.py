@@ -225,6 +225,24 @@ def _configure_board(board: dict, common: dict,
         )
         macs[ip] = _mac_to_int(dest["mac"])
 
+    # Gateway ARP slot for OFF-SUBNET destinations (e.g. the outrigger streaming
+    # 192.168.120.x from a 10.71.0.x source). The 100GbE core routes such dests
+    # via its gateway and looks up the GATEWAY's ARP slot -- NOT the per-dest
+    # slots written above. casm_f.configure() only writes ARP for IPs in `macs`
+    # and never includes a gateway, so that slot stays empty and frames egress
+    # with a broadcast dest MAC that the Linux router (zapdos) silently refuses
+    # to forward. Putting the gateway IP->MAC in `macs` makes configure()
+    # populate slot 1 on every run, so the entry is no longer lost on each
+    # reconfigure (previously required a manual snap.eth.add_arp_entry after
+    # every run). No-op for same-subnet core boards -- they never route via the
+    # gateway, so the slot is simply unused. Optional: layouts without a
+    # `common.gateway` block are unaffected.
+    gateway = common.get("gateway")
+    if gateway is not None:
+        macs[gateway["ip"]] = _mac_to_int(gateway["mac"])
+        LOGGER.info("Adding gateway ARP entry %s -> %s (off-subnet next hop)",
+                    gateway["ip"], gateway["mac"])
+
     # Bring the board up. program_board() programs ONCE, gates on a real tapcp
     # readiness check (instead of the old blind time.sleep(10), which raced the
     # board's re-DHCP/MMCM-relock tail and caused the intermittent
@@ -374,6 +392,49 @@ def sync_time_using_update_telescope_time(snaps):
     concurrently(snaps, lambda s: s.sync.arm_sync(wait_for_sync=True))
     snaps[0].sync.wait_for_sync()
 
+def _connect_board(source_ip: str) -> object:
+    """Connect to an already-programmed, already-configured board WITHOUT
+    reprogramming, re-initialising the ADC, or touching the eth/EQ/packetizer
+    config.
+
+    program_board(program=False) just gates tapcp readiness and constructs the
+    SnapFengine off the board's LIVE register map -- enough to drive snap.sync
+    for a clock re-sync. It assumes the board is already running snap_f (a
+    golden-image board has no register map to introspect and will raise; that's
+    handled per-board by the caller).
+    """
+    LOGGER.info("Connecting (sync-only) to %s …", source_ip)
+    return program_board(source_ip, program=False)
+
+def _run_sync(snaps) -> None:
+    """PPS sanity-check, align all boards to PPS-locked telescope time, verify.
+
+    Shared by the --do_sync (post-configure) and --sync-only paths -- the sync
+    itself only ever touches snap.sync, never the eth/EQ/packetizer config.
+    """
+    LOGGER.info("Doing sync")
+    # PPS presence sanity
+    checks = concurrently(snaps, pps_two_ticks_ok)
+    for s, ((tt0, n0), (tt1, n1), ok) in zip(snaps, checks):
+        print(f"{s.hostname}: PPS tick check ok={ok}  (tt,n): ({tt0},{n0}) -> ({tt1},{n1})")
+
+    # Robust alignment to PPS-locked telescope time
+    sync_time_using_update_telescope_time(snaps)
+
+    # Verify
+    periods, lastpps = verify(snaps)
+    LOGGER.info("period_pps: %s", {s.hostname: p for s, p in zip(snaps, periods)})
+    LOGGER.info("get_tt_of_pps: %s", {s.hostname: v for s, v in zip(snaps, lastpps)})
+
+    # Convenience: print TT delta in clocks and seconds vs reference board
+    tt_ref, n_ref = lastpps[0]
+    for s, (tt, n), period in zip(snaps, lastpps, periods):
+        dclks = tt - tt_ref
+        LOGGER.info(
+            "%s: PPS count=%d  TT delta vs %s [clks]: %d  [s]: %f",
+            s.hostname, n, snaps[0].hostname, dclks, dclks / float(period),
+        )
+
 def verify(snaps):
     periods = concurrently(snaps, lambda s: s.sync.period_pps())
     lastpps = concurrently(snaps, lambda s: s.sync.get_tt_of_pps(wait_for_sync=True))
@@ -396,6 +457,12 @@ def _parse_args() -> argparse.Namespace:
                     default=None)
     ap.add_argument("--nchan-packet", type=int, default=None, help="Override common.nchan_packet")
     ap.add_argument("--do_sync", action="store_true", help="Do sync after configuring")
+    ap.add_argument("--sync-only", action="store_true",
+                    help="ONLY re-sync the clocks on already-programmed, "
+                         "already-configured boards: connect (no reprogram, no "
+                         "ADC re-init, no eth/EQ/packetizer config) and run the "
+                         "PPS/telescope-time alignment. Ignores --programmed, "
+                         "--adc_gain, --eq_coeffs, --fft_shift, --test-mode.")
     ap.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     ap.add_argument("--programmed", action="store_true", help="Skip CasperFpga pre-programming (board already programmed)")
     ap.add_argument("--test-mode", type=str, default=None, help="Test mode for the SNAP", 
@@ -421,6 +488,29 @@ def main() -> None:  # pragma: no cover
         LOGGER.error("Failed to parse YAML layout: %s", exc)
         sys.exit(1)
     
+    # Sync-only: connect to the already-running boards and re-align the clocks.
+    # No reprogram, no ADC re-init, no eth/EQ/packetizer config -- just snap.sync.
+    if args.sync_only:
+        if args.ip is not None:
+            source_ips = list(args.ip)
+        else:
+            source_ips = [board["source_ip"] for board in boards]
+        snaps = []
+        for ip in source_ips:
+            try:
+                snaps.append(_connect_board(ip))
+            except Exception:
+                LOGGER.exception("Connect failed for %s -- skipping", ip)
+                continue
+        LOGGER.info("Connected to %d boards for sync-only", len(snaps))
+        if not snaps:
+            LOGGER.error("No boards connected -- nothing to sync.")
+            sys.exit(1)
+        _run_sync(snaps)
+        # Re-enable tx so streaming resumes after the re-sync (DSP was re-armed).
+        concurrently(snaps, lambda s: s.eth.enable_tx())
+        return
+
     # If IP addresses are provided, configure the board with the given IP address
     if args.ip is not None:
         snaps = []
@@ -466,30 +556,10 @@ def main() -> None:  # pragma: no cover
     if args.do_sync is True and not snaps:
         LOGGER.error("No boards configured successfully -- skipping sync.")
     elif args.do_sync is True:
-        LOGGER.info("Doing sync")
-        # PPS presence sanity
-        checks = concurrently(snaps, pps_two_ticks_ok)
-        for s, ((tt0,n0),(tt1,n1),ok) in zip(snaps, checks):
-            print(f"{s.hostname}: PPS tick check ok={ok}  (tt,n): ({tt0},{n0}) -> ({tt1},{n1})")
+        _run_sync(snaps)
 
-        # Robust alignment to PPS-locked telescope time
-        sync_time_using_update_telescope_time(snaps)
-
-        # Verify
-        periods, lastpps = verify(snaps)
-        LOGGER.info("period_pps: %s", {s.hostname: p for s,p in zip(snaps, periods)})
-        LOGGER.info("get_tt_of_pps: %s", {s.hostname: v for s,v in zip(snaps, lastpps)})
-
-        # Convenience: print TT delta in clocks and seconds vs reference board
-        tt_ref, n_ref = lastpps[0]
-        for s, (tt, n), period in zip(snaps, lastpps, periods):
-            dclks = tt - tt_ref
-            LOGGER.info(
-                "%s: PPS count=%d  TT delta vs %s [clks]: %d  [s]: %f",
-                s.hostname, n, snaps[0].hostname, dclks, dclks / float(period),
-            )
-
-    concurrently(snaps, lambda s: s.eth.enable_tx())
+    if snaps:
+        concurrently(snaps, lambda s: s.eth.enable_tx())
 
 if __name__ == "__main__":  # pragma: no cover
      main()

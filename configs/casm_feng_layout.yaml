@@ -18,20 +18,6 @@ common:
       start_chan: 0
       dest_port: 13000
       freq_range_mhz: [375.0, 390.625]
-    - ip: 192.168.100.3
-      mac: c4:70:bd:74:2e:3d
-      server: casm-server-01
-      nic_name: ens1006f1np1
-      start_chan: 512
-      dest_port: 13001
-      freq_range_mhz: [390.625, 406.25]
-    - ip: 192.168.100.3
-      mac: c4:70:bd:4f:99:11
-      server: casm-server-01
-      nic_name: ens4013f1np1
-      start_chan: 1024
-      dest_port: 13002
-      freq_range_mhz: [406.25, 421.875]
 # Once we have the second server, uncomment these
 # --------------------------------------------------
 #    - ip: 192.168.100.6
