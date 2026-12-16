@@ -201,7 +201,12 @@ def _configure_board(board: dict, common: dict,
         # Obtaining SNAP board mac
         pid = Popen(["arp","-n",source_ip],stdout=PIPE)
         s = pid.communicate()[0]
-        mac = re.search(r"(([a-f\d]{1,2}\:){5}[a-f\d]{1,2})",str(s)).groups()[0]
+        m = re.search(r"(([a-f\d]{1,2}\:){5}[a-f\d]{1,2})",str(s))
+        if m is None:
+            raise RuntimeError(
+                f"No resolved ARP entry for {source_ip}; warm it (ping/connect once) and retry."
+            )
+        mac = m.groups()[0]
         source_mac = int(mac.replace(":",""),16)
         feng_id = feng_id
     else:
